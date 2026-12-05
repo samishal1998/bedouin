@@ -33,10 +33,16 @@ echo "OK: pickup found it"
 # Adopting must never make it Bedouin's to remove. /cfg is mounted read-only,
 # and `add` edits the config, so this half works on a writable copy.
 mkdir -p /tmp/cfg && cp /cfg/bedouin.yaml /tmp/cfg/
-ADD=$(/bedouin --config /tmp/cfg/bedouin.yaml pickup \
-  | sed -n 's/.*bedouin add \([a-z]*:tree\).*/\1/p' | head -1)
-[ -n "$ADD" ] || { echo "FAIL: pickup printed no add line for tree"; exit 1; }
-/bedouin --config /tmp/cfg/bedouin.yaml add "$ADD" --no-apply >/dev/null
+# The row is picked by number, the way a person at the prompt would.
+ROW=$(/bedouin -v --config /tmp/cfg/bedouin.yaml pickup </dev/null \
+  | awk '$3 ~ /^[a-z]+:tree$/ {print $1; exit}')
+ADD=$(/bedouin -v --config /tmp/cfg/bedouin.yaml pickup </dev/null \
+  | awk '$3 ~ /^[a-z]+:tree$/ {print $3; exit}')
+[ -n "$ROW" ] || { echo "FAIL: pickup printed no row for tree"; \
+  /bedouin -v --config /tmp/cfg/bedouin.yaml pickup </dev/null; exit 1; }
+/bedouin -v --config /tmp/cfg/bedouin.yaml pickup --add "$ROW" --no-apply >/dev/null
+grep -q 'name: tree' /tmp/cfg/bedouin.yaml \
+  || { echo "FAIL: pickup --add $ROW did not write tree"; exit 1; }
 /bedouin --config /tmp/cfg/bedouin.yaml apply -y >/dev/null
 grep -A3 '"package/tree"' "$HOME/.local/state/bedouin/state.json" | grep -q '"owner": "preexisting"' \
   || { echo "FAIL: bedouin claimed a package it did not install"; exit 1; }
