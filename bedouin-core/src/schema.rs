@@ -141,6 +141,10 @@ pub struct RawRepo {
     /// snapshot bedouin owns, refreshed by `sync`.
     #[serde(default)]
     pub subdir: Option<Val>,
+    /// A repository you work in, not just read: `bedouin sync` commits what
+    /// changed in it and pushes, the way it does the config repository.
+    #[serde(default)]
+    pub push: bool,
     #[serde(default)]
     pub only: Option<OneOrMany<String>>,
 }
@@ -385,6 +389,8 @@ pub struct Repo {
     pub dest: String,
     pub r#ref: Option<String>,
     pub subdir: Option<String>,
+    #[serde(default)]
+    pub push: bool,
     pub resolved_from: Provenance,
 }
 
@@ -821,11 +827,20 @@ pub fn resolve(raw: &RawConfig, vocab: &Vocabulary, facts: &Facts) -> Result<Con
             ),
             None => None,
         };
+        // A snapshot is wiped and re-exported on every sync; there is no
+        // working tree in it to commit from.
+        if repo.push && subdir.is_some() {
+            return Err(ConfigError::new(
+                "`push: true` and `subdir:` do not mix: a subdir is an exported snapshot with no history to push. Clone the whole repository and `links:` the part you need",
+            )
+            .in_item(&item));
+        }
         repos.push(Repo {
             url,
             dest,
             r#ref: reference,
             subdir,
+            push: repo.push,
             resolved_from: prov,
         });
     }

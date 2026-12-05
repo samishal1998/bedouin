@@ -15,6 +15,16 @@
 //! to disable. gh answers for the hosts it is signed into and stays silent
 //! for every other, so this is inert everywhere it does not help. SSH remotes
 //! never consult credential helpers and are untouched.
+//!
+//! GitHub over https when GitHub refuses this machine's ssh key. A config
+//! cloned on another machine keeps its `git@github.com:` remote, and a machine
+//! whose key GitHub does not know then fails every pull and push with
+//! `Permission denied (publickey)` -- while gh sits there signed in, unasked,
+//! because credential helpers only answer https. So a network command that
+//! would reach GitHub over ssh first asks GitHub, once, whether ssh works; on
+//! an explicit refusal the command is rewritten (`url.<https>.insteadOf`) for
+//! that one run. The remote itself is never changed, and anything short of a
+//! refusal -- no ssh, no network, a timeout -- leaves the command alone.
 
 use crate::host::{Cmd, Host};
 use std::collections::BTreeMap;
@@ -37,6 +47,12 @@ pub fn git(host: &dyn Host, mut env: BTreeMap<String, String>, args: &[String]) 
         argv.push("-c".into());
         argv.push("credential.helper=!gh auth git-credential".into());
     }
+    if reaches_github_over_ssh(host, args) && github_refuses_ssh(host, &env) {
+        for from in ["git@github.com:", "ssh://git@github.com/"] {
+            argv.push("-c".into());
+            argv.push(format!("url.https://github.com/.insteadOf={from}"));
+        }
+    }
     argv.extend(args.iter().cloned());
 
     let mut cmd = Cmd::new(argv);
@@ -44,10 +60,81 @@ pub fn git(host: &dyn Host, mut env: BTreeMap<String, String>, args: &[String]) 
     cmd
 }
 
+fn is_github_ssh(s: &str) -> bool {
+    s.contains("git@github.com:") || s.contains("ssh://git@github.com/")
+}
+
+/// A command that talks to a remote, and that remote is GitHub over ssh:
+/// named in the arguments (a clone), or in the repository's own config (a
+/// pull or push run with `-C`).
+fn reaches_github_over_ssh(host: &dyn Host, args: &[String]) -> bool {
+    const NETWORK: [&str; 5] = ["clone", "fetch", "pull", "push", "ls-remote"];
+    if !args.iter().any(|a| NETWORK.contains(&a.as_str())) {
+        return false;
+    }
+    if args.iter().any(|a| is_github_ssh(a)) {
+        return true;
+    }
+    let Some(dir) = args
+        .iter()
+        .position(|a| a == "-C")
+        .and_then(|i| args.get(i + 1))
+    else {
+        return false;
+    };
+    host.read(&PathBuf::from(dir).join(".git/config"))
+        .ok()
+        .flatten()
+        .is_some_and(|b| is_github_ssh(&String::from_utf8_lossy(&b)))
+}
+
+thread_local! {
+    static GITHUB_SSH_REFUSED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether GitHub turns this machine's ssh key away, asked once per thread.
+/// Only an explicit "Permission denied" counts: a missing ssh, a dead network
+/// or a timeout is not evidence https would do better.
+pub fn github_refuses_ssh(host: &dyn Host, env: &BTreeMap<String, String>) -> bool {
+    if let Some(v) = GITHUB_SSH_REFUSED.with(|c| c.get()) {
+        return v;
+    }
+    let refused = ssh_answer(host, env).is_some_and(|a| a.contains("Permission denied"));
+    GITHUB_SSH_REFUSED.with(|c| c.set(Some(refused)));
+    refused
+}
+
+/// What `ssh -T git@github.com` says, or None when it could not be asked.
+pub fn ssh_answer(host: &dyn Host, env: &BTreeMap<String, String>) -> Option<String> {
+    let mut cmd = Cmd::new([
+        "ssh",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=8",
+        "-T",
+        "git@github.com",
+    ]);
+    cmd.env = env.clone();
+    cmd.stdin_null = true;
+    cmd.timeout = Some(std::time::Duration::from_secs(15));
+    let mut said = String::new();
+    let status = host
+        .run(&cmd, &mut |l| match l {
+            crate::host::Line::Out(s) | crate::host::Line::Err(s) => {
+                said.push_str(&s);
+                said.push('\n');
+            }
+            _ => {}
+        })
+        .ok()?;
+    (!status.timed_out && status.code != 127).then_some(said)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::FakeHost;
+    use crate::host::{FakeHost, FakeRun};
 
     fn env() -> BTreeMap<String, String> {
         BTreeMap::from([("PATH".into(), "/usr/bin:/opt/tools".into())])
@@ -84,6 +171,88 @@ mod tests {
 
         let without = git(&FakeHost::new(), env(), &["pull".into()]);
         assert_eq!(without.argv, vec!["git", "pull"]);
+    }
+
+    const SSH: &str = "ssh -o BatchMode=yes -o ConnectTimeout=8 -T git@github.com";
+
+    #[test]
+    fn github_refusing_the_key_sends_the_command_over_https() {
+        // The machine that started this: an ssh remote, a key GitHub does not
+        // know, and gh signed in but never asked.
+        let host = FakeHost::new()
+            .with_file(
+                "/cfg/.git/config",
+                "[remote \"origin\"]\n\turl = git@github.com:me/cfg.git\n",
+            )
+            .with_command(
+                SSH,
+                FakeRun {
+                    code: 255,
+                    stderr: vec!["git@github.com: Permission denied (publickey).".into()],
+                    ..Default::default()
+                },
+            );
+        let cmd = git(&host, env(), &["-C".into(), "/cfg".into(), "pull".into()]);
+        assert!(
+            cmd.argv
+                .contains(&"url.https://github.com/.insteadOf=git@github.com:".to_string()),
+            "{:?}",
+            cmd.argv
+        );
+        // Asked once, not once per command.
+        let _ = git(&host, env(), &["-C".into(), "/cfg".into(), "push".into()]);
+        assert_eq!(
+            host.ran
+                .borrow()
+                .iter()
+                .filter(|c| c.display() == SSH)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn ssh_that_works_or_cannot_be_asked_is_left_alone() {
+        let ok = FakeHost::new().with_command(
+            SSH,
+            FakeRun {
+                code: 1,
+                stderr: vec!["Hi me! You've successfully authenticated".into()],
+                ..Default::default()
+            },
+        );
+        let cmd = git(
+            &ok,
+            env(),
+            &["clone".into(), "git@github.com:me/x".into(), "d".into()],
+        );
+        assert!(!cmd.argv.iter().any(|a| a.contains("insteadOf")));
+
+        std::thread::spawn(|| {
+            // A fresh thread, so the answer above is not reused. ssh is
+            // unscripted here: not installed, which is no reason to switch.
+            let cmd = git(
+                &FakeHost::new(),
+                env(),
+                &["clone".into(), "git@github.com:me/x".into(), "d".into()],
+            );
+            assert!(!cmd.argv.iter().any(|a| a.contains("insteadOf")));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn local_commands_and_other_remotes_never_ask() {
+        let host =
+            FakeHost::new().with_file("/cfg/.git/config", "url = git@github.com:me/cfg.git\n");
+        let _ = git(&host, env(), &["-C".into(), "/cfg".into(), "status".into()]);
+        let _ = git(
+            &host,
+            env(),
+            &["clone".into(), "https://github.com/me/x".into(), "d".into()],
+        );
+        assert!(host.ran.borrow().is_empty());
     }
 }
 

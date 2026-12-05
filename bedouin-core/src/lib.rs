@@ -12,6 +12,7 @@ pub mod gitcmd;
 pub mod gitsync;
 pub mod host;
 pub mod loader;
+pub mod pickup;
 pub mod plan;
 pub mod probe;
 pub mod recipe;

@@ -172,8 +172,18 @@ enum Command {
         #[arg(long)]
         generate: bool,
     },
-    /// Find packages installed by hand that the config does not declare.
-    Pickup,
+    /// What is on this machine that the config does not declare, ranked by
+    /// how much you use it. Pick rows to add them in one edit.
+    Pickup {
+        /// Add these rows without asking: `1-3,5`, or `all` for every one that
+        /// can be added.
+        #[arg(long, value_name = "ROWS")]
+        add: Option<String>,
+        #[arg(long)]
+        no_apply: bool,
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
     /// List the environment variables this config reads.
     Env {
         /// Write a commented .env.bedouin beside the config.
@@ -1117,6 +1127,16 @@ fn main() -> ExitCode {
                 if !dest.join(".git").exists() {
                     continue;
                 }
+                if repo.push {
+                    match gitsync::push_owned(&host, &dest, "bedouin sync: local changes") {
+                        Ok(what) => println!("{}: {what}", dest.display()),
+                        Err(e) => {
+                            eprintln!("bedouin: {}: {e}", dest.display());
+                            repo_failed = true;
+                        }
+                    }
+                    continue;
+                }
                 match git(&dest, &["pull", "--ff-only"]) {
                     Ok(out) => {
                         println!("{}: {}", dest.display(), out.lines().next().unwrap_or("ok"))
@@ -1661,68 +1681,114 @@ fn main() -> ExitCode {
             yes,
         ),
 
-        Command::Pickup => {
-            let declared: std::collections::BTreeSet<&str> = outcome
-                .config
-                .packages
-                .iter()
-                .map(|p| p.name.as_str())
-                .collect();
-            let mut rows: Vec<(bedouin_core::facts::Manager, Vec<String>)> = Vec::new();
-            let mut silent: Vec<bedouin_core::facts::Manager> = Vec::new();
-            for m in &outcome.facts.managers {
-                let Some(mut cmd) = bedouin_core::recipe::list_manual(*m) else {
-                    silent.push(*m);
-                    continue;
-                };
-                // The same environment apply gives a step. Without it the PATH
-                // is whatever the ambient shell had, which finds apt-get in
-                // /usr/bin and misses npm in mise's shims and cargo in
-                // ~/.cargo/bin -- silently, as an empty answer.
-                cmd.env = bedouin_core::apply::step_env(&outcome.state, &outcome.facts);
-                let mut found: Vec<String> = Vec::new();
-                // A manager that cannot answer right now is not a failure:
-                // pickup is a question, and a partial answer beats an error.
-                let _ = bedouin_core::host::Host::run(&host, &cmd, &mut |l| {
-                    // stdout only: a manager warning on stderr is not a package.
-                    if let bedouin_core::host::Line::Out(text) = l {
-                        let name = text.trim();
-                        if !name.is_empty() && !declared.contains(name) {
-                            found.push(name.to_string());
-                        }
-                    }
-                });
-                found.sort();
-                found.dedup();
-                if !found.is_empty() {
-                    rows.push((*m, found));
-                }
-            }
-            if rows.is_empty() {
-                println!("Nothing installed by hand that the config does not already declare.");
-            } else {
-                let total: usize = rows.iter().map(|(_, v)| v.len()).sum();
-                println!("{total} installed by hand, not in the config:\n");
-                for (m, names) in &rows {
-                    for n in names {
-                        println!("  {n:<28}  bedouin add {m}:{n}");
-                    }
-                }
-                println!("\nAdding one records what is already there; it does not reinstall it.");
-            }
-            if !silent.is_empty() && cli.verbose {
-                let list: Vec<String> = silent.iter().map(|m| m.to_string()).collect();
+        Command::Pickup { add, no_apply, yes } => {
+            use bedouin_core::pickup;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            let got = pickup::gather(
+                &host,
+                &pickup::Inputs {
+                    config: &outcome.config,
+                    state: &outcome.state,
+                    managers: &outcome.facts.managers,
+                    home: &outcome.facts.home,
+                    env: bedouin_core::apply::step_env(&outcome.state, &outcome.facts),
+                    now,
+                },
+            );
+            if cli.verbose && !got.silent.is_empty() {
+                let list: Vec<String> = got.silent.iter().map(|m| m.to_string()).collect();
                 println!(
-                    "\nNot asked: {}. See `bedouin help pickup`.",
+                    "Not asked (they cannot say what was installed by hand): {}\n",
                     list.join(", ")
                 );
             }
-            // Always 0. This is information, not drift: a status that never
-            // returns to zero tells you nothing the second time.
-            ExitCode::SUCCESS
+            if got.candidates.is_empty() {
+                println!("Nothing here that the config does not already declare.");
+                return ExitCode::SUCCESS;
+            }
+            // Installed by hand and never run here is most of an apt list
+            // (cloud-init, grub, lvm2): fold it unless asked, or unless it
+            // is all there is.
+            let mut got = got;
+            let all_rows = got.candidates.len();
+            if !cli.verbose && got.candidates.iter().any(|c| c.score > 3) {
+                got.candidates.retain(|c| c.score > 3);
+            }
+            let folded = all_rows - got.candidates.len();
+            println!("{:>3}  {:>5}  {:<30}  why", "#", "score", "add");
+            for (i, c) in got.candidates.iter().enumerate() {
+                let what = c.spec().unwrap_or_else(|| c.name.clone());
+                println!(
+                    "{:>3}  {:>5}  {:<30}  {}",
+                    i + 1,
+                    c.score,
+                    what,
+                    c.reasons(now)
+                );
+            }
+            if folded > 0 {
+                println!("  … and {folded} more installed by hand but never run here: `bedouin -v pickup` lists them");
+            }
+            let answer = match add {
+                Some(a) => a,
+                None if std::io::IsTerminal::is_terminal(&std::io::stdin()) => {
+                    use std::io::Write;
+                    print!("\nAdd which? Rows like 1-3,5, `all`, or enter for none: ");
+                    let _ = std::io::stdout().flush();
+                    let mut a = String::new();
+                    let _ = std::io::stdin().read_line(&mut a);
+                    a
+                }
+                None => {
+                    println!("\n`bedouin pickup --add 1-3,5` adds rows. Adding records what is there; it does not reinstall.");
+                    return ExitCode::SUCCESS;
+                }
+            };
+            let rows = match pickup_rows(answer.trim(), got.candidates.len()) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("bedouin: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let all = answer.trim().eq_ignore_ascii_case("all");
+            let mut specs: Vec<(String, String)> = Vec::new();
+            for r in rows {
+                let c = &got.candidates[r];
+                match (c.manager, c.spec()) {
+                    (Some(m), Some(_)) => specs.push((c.name.clone(), m.to_string())),
+                    // Named outright, so say why nothing happened to it.
+                    _ if !all => eprintln!("  skipped {}: {}", c.name, c.reasons(now)),
+                    _ => {}
+                }
+            }
+            if specs.is_empty() {
+                println!("Nothing added.");
+                return ExitCode::SUCCESS;
+            }
+            let names: Vec<&str> = specs.iter().map(|(n, _)| n.as_str()).collect();
+            let done = format!("Added {}.", names.join(", "));
+            edit_then_apply(
+                &host,
+                &outcome,
+                cli.config.as_deref(),
+                cli.verbose,
+                &cwd,
+                no_apply,
+                yes,
+                |text| {
+                    specs.iter().try_fold(text.to_string(), |t, (n, m)| {
+                        bedouin_core::edit::add_package(&t, n, m, None)
+                    })
+                },
+                &done,
+            )
         }
 
         Command::Doctor => {
+            use bedouin_core::gitsync;
             let report = match bedouin_core::doctor::check(
                 &outcome.state,
                 &outcome.config,
@@ -1736,6 +1802,40 @@ fn main() -> ExitCode {
                 }
             };
             print!("{}", report.render(cli.verbose));
+            // Git: how GitHub is reached, and each repository bedouin keeps.
+            // Read-only and offline apart from the one ssh question.
+            let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+            let mut repos = vec![(outcome.loaded.root.clone(), true)];
+            for r in outcome.config.repos.iter().filter(|r| r.subdir.is_none()) {
+                let dest = bedouin_core::loader::normalize(
+                    &r.dest,
+                    &outcome.facts.home,
+                    &outcome.facts.home,
+                );
+                if dest.join(".git").exists() {
+                    repos.push((dest, r.push));
+                }
+            }
+            let rows: Vec<_> = repos
+                .iter()
+                .filter(|(p, _)| gitsync::is_repo(&host, p))
+                .map(|(p, push)| gitsync::RepoHealth::read(&host, p, *push))
+                .collect();
+            let github = gitsync::github_line(&host, &env);
+            let noisy: Vec<_> = rows.iter().filter(|r| r.summary() != "clean").collect();
+            if github.is_some() || !noisy.is_empty() || cli.verbose {
+                println!("\ngit");
+                if let Some(g) = github {
+                    println!("  ! {g}");
+                }
+                for r in if cli.verbose {
+                    rows.iter().collect()
+                } else {
+                    noisy
+                } {
+                    println!("  {}  {}", tilde(&r.path, &outcome.facts.home), r.summary());
+                }
+            }
             // 0 clean, 2 drift -- mirroring `plan`, so a CI check reads the same.
             ExitCode::from(report.exit_code() as u8)
         }
@@ -1864,6 +1964,32 @@ fn main() -> ExitCode {
             ExitCode::from(outcome.plan.exit_code() as u8)
         }
     }
+}
+
+fn tilde(p: &std::path::Path, home: &std::path::Path) -> String {
+    match p.strip_prefix(home) {
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => p.display().to_string(),
+    }
+}
+
+/// `1-3,5` or `all` into zero-based rows; empty is none.
+fn pickup_rows(s: &str, n: usize) -> Result<Vec<usize>, String> {
+    if s.eq_ignore_ascii_case("all") {
+        return Ok((0..n).collect());
+    }
+    let mut out = Vec::new();
+    for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (a, b) = part.split_once('-').unwrap_or((part, part));
+        let (a, b): (usize, usize) = match (a.trim().parse(), b.trim().parse()) {
+            (Ok(a), Ok(b)) if a >= 1 && a <= b && b <= n => (a, b),
+            _ => return Err(format!("`{part}` is not a row between 1 and {n}")),
+        };
+        out.extend(a - 1..b);
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
 }
 
 #[cfg(test)]
