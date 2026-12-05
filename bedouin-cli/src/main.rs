@@ -1805,22 +1805,15 @@ fn main() -> ExitCode {
             // Git: how GitHub is reached, and each repository bedouin keeps.
             // Read-only and offline apart from the one ssh question.
             let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
-            let mut repos = vec![(outcome.loaded.root.clone(), true)];
-            for r in outcome.config.repos.iter().filter(|r| r.subdir.is_none()) {
-                let dest = bedouin_core::loader::normalize(
-                    &r.dest,
-                    &outcome.facts.home,
-                    &outcome.facts.home,
-                );
-                if dest.join(".git").exists() {
-                    repos.push((dest, r.push));
-                }
-            }
-            let rows: Vec<_> = repos
-                .iter()
-                .filter(|(p, _)| gitsync::is_repo(&host, p))
-                .map(|(p, push)| gitsync::RepoHealth::read(&host, p, *push))
-                .collect();
+            let rows: Vec<_> = gitsync::kept(
+                &host,
+                &outcome.loaded.root,
+                &outcome.config.repos,
+                &outcome.facts.home,
+            )
+            .iter()
+            .map(|(p, push)| gitsync::RepoHealth::read(&host, p, *push))
+            .collect();
             let github = gitsync::github_line(&host, &env);
             let noisy: Vec<_> = rows.iter().filter(|r| r.summary() != "clean").collect();
             if github.is_some() || !noisy.is_empty() || cli.verbose {

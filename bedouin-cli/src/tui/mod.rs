@@ -1,14 +1,15 @@
 //! `bedouin tui` — the config and the plan, navigable, editable, diffable.
 //!
-//! Applying SUSPENDS the terminal rather than rendering progress in a widget.
-//! That is not a shortcut: `apply` runs `sudo -v` with inherited stdin, and
-//! inside a raw-mode alternate screen that prompt is invisible and the run
-//! hangs. Out of the alternate screen sudo works, and the run is literally
-//! `bedouin apply` — same function, same renderer, same colours. `$EDITOR`
-//! is suspended the same way and for the same reason.
+//! Commands -- apply, sync, remove, absorb, adopt -- run as `bedouin <cmd> -y`
+//! in a child whose output streams into a pane (`job.rs`). The one thing a
+//! pane cannot do is take a sudo password: inside a raw-mode alternate screen
+//! the prompt is invisible and the run hangs. So when sudo would ask, the TUI
+//! steps out for `sudo -v` alone, then runs the command in the pane on the
+//! credential that left behind. `$EDITOR` is suspended the same way.
 
 mod art;
 mod diff;
+mod job;
 mod model;
 mod theme;
 mod view;
@@ -19,7 +20,7 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use crossterm::ExecutableCommand;
-use model::{App, Mode, Section};
+use model::{App, Mode, Pending, Section};
 use ratatui::prelude::*;
 use std::path::Path;
 use std::process::ExitCode;
@@ -31,8 +32,9 @@ use std::time::Duration;
 enum Step {
     Stay,
     Quit,
-    Apply,
     Edit,
+    Replan,
+    Run(Pending),
 }
 
 pub fn run(host: &OsHost, config: Option<&Path>, cwd: &Path, verbose: bool) -> ExitCode {
@@ -63,6 +65,9 @@ pub fn run(host: &OsHost, config: Option<&Path>, cwd: &Path, verbose: bool) -> E
     };
 
     let code = loop {
+        if let Mode::Job(j) = &mut app.mode {
+            j.pump();
+        }
         if term.draw(|f| view::draw(&mut app, f)).is_err() {
             break ExitCode::FAILURE;
         }
@@ -76,12 +81,15 @@ pub fn run(host: &OsHost, config: Option<&Path>, cwd: &Path, verbose: bool) -> E
         match step {
             Step::Stay => {}
             Step::Quit => break ExitCode::SUCCESS,
-            Step::Apply | Step::Edit => {
+            Step::Replan => {
+                app.note = Some(match app.replan(host, config, cwd) {
+                    Ok(()) => "re-planned".into(),
+                    Err(e) => e,
+                });
+            }
+            Step::Edit => {
                 let _ = leave(&mut term);
-                let outcome = match step {
-                    Step::Apply => app.apply(host, config, cwd, verbose),
-                    _ => app.edit_in_editor(host, config, cwd),
-                };
+                let outcome = app.edit_in_editor(host, config, cwd);
                 match enter() {
                     Ok(t) => term = t,
                     Err(e) => {
@@ -91,6 +99,36 @@ pub fn run(host: &OsHost, config: Option<&Path>, cwd: &Path, verbose: bool) -> E
                 }
                 if let Err(e) = outcome {
                     app.note = Some(e);
+                }
+            }
+            Step::Run(p) => {
+                let root = app.needs_root() || matches!(p.args[0].as_str(), "sync" | "remove");
+                if root && !sudo_ready() {
+                    let _ = leave(&mut term);
+                    println!("bedouin needs sudo for this run:");
+                    let ok = std::process::Command::new("sudo")
+                        .arg("-v")
+                        .status()
+                        .is_ok_and(|s| s.success());
+                    match enter() {
+                        Ok(t) => term = t,
+                        Err(e) => {
+                            eprintln!("bedouin: {e}");
+                            break ExitCode::FAILURE;
+                        }
+                    }
+                    if !ok {
+                        app.note = Some("sudo was not granted; nothing ran".into());
+                        continue;
+                    }
+                }
+                let mut args = p.args.clone();
+                if verbose {
+                    args.insert(0, "-v".into());
+                }
+                match job::Job::start(&p.title, &args, config) {
+                    Ok(j) => app.mode = Mode::Job(j),
+                    Err(e) => app.note = Some(e),
                 }
             }
         }
@@ -145,13 +183,31 @@ fn key(app: &mut App, host: &dyn bedouin_core::host::Host) -> Result<Step, Strin
             Ok(Step::Stay)
         }
 
-        Mode::Confirm => Ok(match k.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') => Step::Apply,
-            _ => {
-                app.mode = Mode::Browse;
-                Step::Stay
+        Mode::Confirm(_) => {
+            let Mode::Confirm(p) = std::mem::replace(&mut app.mode, Mode::Browse) else {
+                unreachable!()
+            };
+            Ok(match k.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => Step::Run(p),
+                _ => Step::Stay,
+            })
+        }
+
+        // A command running, or finished and waiting to be read.
+        Mode::Job(j) => {
+            match k.code {
+                KeyCode::Down | KeyCode::Char('j') => j.scroll(1),
+                KeyCode::Up | KeyCode::Char('k') => j.scroll(-1),
+                KeyCode::PageDown => j.scroll(20),
+                KeyCode::PageUp => j.scroll(-20),
+                _ if j.done.is_some() => {
+                    app.mode = Mode::Browse;
+                    return Ok(Step::Replan);
+                }
+                _ => {}
             }
-        }),
+            Ok(Step::Stay)
+        }
 
         Mode::Diff(_) => {
             match k.code {
@@ -167,10 +223,65 @@ fn key(app: &mut App, host: &dyn bedouin_core::host::Host) -> Result<Step, Strin
             KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => Ok(Step::Quit),
             KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
                 app.cycle_section(1);
+                app.ensure(host);
                 Ok(Step::Stay)
             }
             KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
                 app.cycle_section(-1);
+                app.ensure(host);
+                Ok(Step::Stay)
+            }
+            KeyCode::Char(' ') if app.section == Section::Pickup => {
+                app.toggle_mark();
+                Ok(Step::Stay)
+            }
+            KeyCode::Enter if app.section == Section::Pickup => {
+                app.add_picked(host)?;
+                Ok(Step::Stay)
+            }
+            KeyCode::Char('p') if app.section == Section::Git => {
+                app.push_selected(host);
+                Ok(Step::Stay)
+            }
+            KeyCode::Char('s') => {
+                app.ask(
+                    "sync: pull the config and repos, push the ones you own, then apply?",
+                    "bedouin sync",
+                    &["sync", "-y"],
+                );
+                Ok(Step::Stay)
+            }
+            KeyCode::Char('x') => {
+                match app.selected_entry() {
+                    Some((name, lang)) => {
+                        let mut args = vec!["remove", name.as_str(), "-y"];
+                        if lang {
+                            args.push("--language");
+                        }
+                        app.ask(
+                            &format!("remove `{name}` from the config and apply?"),
+                            &format!("bedouin remove {name}"),
+                            &args,
+                        );
+                    }
+                    None => app.note = Some("x removes a package or language".into()),
+                }
+                Ok(Step::Stay)
+            }
+            KeyCode::Char('A') => {
+                app.ask(
+                    "absorb: lift every hand edit of managed content back into the config?",
+                    "bedouin absorb",
+                    &["absorb", "-y"],
+                );
+                Ok(Step::Stay)
+            }
+            KeyCode::Char('C') => {
+                app.ask(
+                    "adopt: write the completion generators apply found into the config?",
+                    "bedouin completions --adopt",
+                    &["completions", "--adopt", "-y"],
+                );
                 Ok(Step::Stay)
             }
             KeyCode::Down | KeyCode::Char('j') => {
@@ -203,15 +314,12 @@ fn key(app: &mut App, host: &dyn bedouin_core::host::Host) -> Result<Step, Strin
                 Ok(Step::Stay)
             }
             KeyCode::Char('e') => Ok(Step::Edit),
-            KeyCode::Char('r') => {
-                app.note = Some("re-planned".into());
-                Ok(Step::Stay)
-            }
+            KeyCode::Char('r') => Ok(Step::Replan),
             KeyCode::Char('a') => {
                 if app.plan_rows.is_empty() {
                     app.note = Some("nothing to apply".into());
                 } else {
-                    app.mode = Mode::Confirm;
+                    app.ask("apply these changes?", "bedouin apply", &["apply", "-y"]);
                 }
                 Ok(Step::Stay)
             }
@@ -222,6 +330,21 @@ fn key(app: &mut App, host: &dyn bedouin_core::host::Host) -> Result<Step, Strin
             _ => Ok(Step::Stay),
         },
     }
+}
+
+/// Root, or sudo already holding a credential: nothing would prompt.
+fn sudo_ready() -> bool {
+    let root = std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .is_ok_and(|o| o.stdout.trim_ascii() == b"0");
+    root || std::process::Command::new("sudo")
+        .args(["-n", "true"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 type Term = Terminal<CrosstermBackend<std::io::Stdout>>;
@@ -654,7 +777,37 @@ links:
     fn confirming_is_asked_for_before_applying() {
         let mut a = app();
         assert!(matches!(a.mode, Mode::Browse));
-        a.mode = Mode::Confirm;
+        a.ask("apply these changes?", "bedouin apply", &["apply", "-y"]);
         assert!(screen(&mut a).contains("y / n"), "it asks first");
+    }
+
+    #[test]
+    fn pickup_marks_rows_and_adds_them_in_one_edit() {
+        let apt = bedouin_core::recipe::list_manual(bedouin_core::facts::Manager::Apt)
+            .unwrap()
+            .display();
+        let h = host()
+            .with_command(&apt, FakeRun::ok("htop\nbtop\njq"))
+            .with_file("/home/t/.zsh_history", ": 1:0;btop\n");
+        let mut a =
+            App::load(&h, Some(Path::new("/cfg/bedouin.yaml")), Path::new("/cfg")).expect("load");
+        a.go(Section::Pickup);
+        a.ensure(&h);
+        let out = screen(&mut a);
+        assert!(out.contains("htop") && out.contains("btop"), "{out}");
+        assert!(!out.contains(" jq "), "declared, so not offered:\n{out}");
+        // Mark both, add them together.
+        a.select(0);
+        a.toggle_mark();
+        a.toggle_mark();
+        assert_eq!(a.marks.len(), 2);
+        a.add_picked(&h).expect("add");
+        let text =
+            String::from_utf8(h.files.borrow()[Path::new("/cfg/bedouin.yaml")].clone()).unwrap();
+        assert!(
+            text.contains("name: htop") && text.contains("name: btop"),
+            "{text}"
+        );
+        assert!(matches!(a.mode, Mode::Diff(_)), "the edit is shown");
     }
 }

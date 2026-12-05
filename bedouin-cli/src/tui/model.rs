@@ -9,7 +9,6 @@ use bedouin_core::run;
 use bedouin_core::{doctor, envfile, render};
 use ratatui::widgets::ListState;
 use std::path::Path;
-use std::process::ExitCode;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Section {
@@ -21,11 +20,13 @@ pub enum Section {
     Aliases,
     Languages,
     Doctor,
+    Git,
+    Pickup,
     Env,
 }
 
 impl Section {
-    pub const ALL: [Section; 9] = [
+    pub const ALL: [Section; 11] = [
         Section::Plan,
         Section::Packages,
         Section::Files,
@@ -34,6 +35,8 @@ impl Section {
         Section::Aliases,
         Section::Languages,
         Section::Doctor,
+        Section::Git,
+        Section::Pickup,
         Section::Env,
     ];
 
@@ -47,6 +50,8 @@ impl Section {
             Section::Aliases => "aliases",
             Section::Languages => "languages",
             Section::Doctor => "doctor",
+            Section::Git => "git",
+            Section::Pickup => "pickup",
             Section::Env => "env",
         }
     }
@@ -100,9 +105,18 @@ impl Form {
 
 pub enum Mode {
     Browse,
-    Confirm,
+    /// A question before running a command: y runs it, anything else not.
+    Confirm(Pending),
     Form(Form),
     Diff(DiffView),
+    Job(super::job::Job),
+}
+
+/// A bedouin command waiting on a yes.
+pub struct Pending {
+    pub question: String,
+    pub title: String,
+    pub args: Vec<String>,
 }
 
 pub struct DiffView {
@@ -125,9 +139,19 @@ pub struct App {
     languages: Vec<Row>,
     doctor_rows: Vec<Row>,
     env_rows: Vec<Row>,
+    /// Git and pickup ask the network and the package managers, which is
+    /// seconds, not milliseconds: built on first visit, not on every re-plan.
+    git_rows: Vec<Row>,
+    git_paths: Vec<Option<(std::path::PathBuf, bool)>>,
+    git_loaded: bool,
+    pickup_rows: Vec<Row>,
+    pickup: Vec<bedouin_core::pickup::Candidate>,
+    pickup_loaded: bool,
+    /// Rows of `pickup` marked with space, to add together.
+    pub marks: std::collections::BTreeSet<usize>,
 
     /// One cursor per section, so moving between them keeps your place.
-    state: [ListState; 9],
+    state: [ListState; 11],
     pub warnings: Vec<String>,
 
     outcome: run::Outcome,
@@ -153,6 +177,13 @@ impl App {
             languages: vec![],
             doctor_rows: vec![],
             env_rows: vec![],
+            git_rows: vec![],
+            git_paths: vec![],
+            git_loaded: false,
+            pickup_rows: vec![],
+            pickup: vec![],
+            pickup_loaded: false,
+            marks: Default::default(),
             state: std::array::from_fn(|_| ListState::default()),
             warnings: vec![],
             outcome,
@@ -479,6 +510,11 @@ impl App {
             })
             .collect();
 
+        // What changed may be exactly what these show: re-ask on next look.
+        self.git_loaded = false;
+        self.pickup_loaded = false;
+        self.ensure(host);
+
         for (i, s) in Section::ALL.iter().enumerate() {
             let len = self.rows_of(*s).len();
             let sel = self.state[i].selected().unwrap_or(0);
@@ -496,6 +532,8 @@ impl App {
             Section::Aliases => &self.aliases,
             Section::Languages => &self.languages,
             Section::Doctor => &self.doctor_rows,
+            Section::Git => &self.git_rows,
+            Section::Pickup => &self.pickup_rows,
             Section::Env => &self.env_rows,
         }
     }
@@ -819,28 +857,255 @@ impl App {
         Ok(())
     }
 
-    // ---------------------------------------------------------------- apply
+    // ------------------------------------------------------ git and pickup
 
-    pub fn apply(
-        &mut self,
-        host: &OsHost,
-        config: Option<&Path>,
-        cwd: &Path,
-        verbose: bool,
-    ) -> Result<(), String> {
-        self.mode = Mode::Browse;
-        // Re-plan rather than reuse: `run_apply` takes the outcome by value,
-        // and a plan is cheap next to what it is about to do.
-        let o = run::plan(host, config, cwd).map_err(|e| e.to_string())?;
-        let code = crate::run_apply(host, o, verbose, &Default::default());
-        println!();
-        if code == ExitCode::SUCCESS {
-            println!("press any key to return to bedouin");
-        } else {
-            println!("the run did not finish cleanly — press any key to return");
+    /// Build the slow sections if the one on screen is one of them.
+    pub fn ensure(&mut self, host: &dyn Host) {
+        match self.section {
+            Section::Git if !self.git_loaded => self.load_git(host),
+            Section::Pickup if !self.pickup_loaded => self.load_pickup(host),
+            _ => {}
         }
-        let _ = crossterm::event::read();
-        self.replan(host, config, cwd)
+    }
+
+    fn load_git(&mut self, host: &dyn Host) {
+        use bedouin_core::gitsync;
+        let o = &self.outcome;
+        let env: std::collections::BTreeMap<String, String> = o.facts.env.clone();
+        let mut rows = Vec::new();
+        let mut paths = Vec::new();
+        if let Some(line) = gitsync::github_line(host, &env) {
+            let mut l = line.lines().map(str::trim);
+            rows.push(Row {
+                sigil: '!',
+                kind: "auth".into(),
+                name: "github".into(),
+                detail: l.next().unwrap_or_default().to_string(),
+                fields: vec![],
+                plan_id: None,
+                details: vec![("what".into(), line.replace("\n      ", "\n"))],
+            });
+            paths.push(None);
+        }
+        for (p, push) in gitsync::kept(host, &o.loaded.root, &o.config.repos, &o.facts.home) {
+            let h = gitsync::RepoHealth::read(host, &p, push);
+            let sum = h.summary();
+            let mut details = vec![
+                ("path".into(), p.display().to_string()),
+                ("remote".into(), h.remote.clone()),
+                (
+                    "pushes".into(),
+                    if push {
+                        "yes: `sync` commits and pushes it; p does it now".into()
+                    } else {
+                        "no: pull-only. `push: true` on the repo changes that".into()
+                    },
+                ),
+            ];
+            if let Ok(st) = &h.status {
+                details.push(("branch".into(), st.branch.clone()));
+            }
+            rows.push(Row {
+                sigil: if sum == "clean" { ' ' } else { '~' },
+                kind: if p == o.loaded.root {
+                    "config".into()
+                } else if push {
+                    "push".into()
+                } else {
+                    "pull".into()
+                },
+                name: tilde(&p, &o.facts.home),
+                detail: sum,
+                fields: vec![],
+                plan_id: None,
+                details,
+            });
+            paths.push(Some((p, push)));
+        }
+        self.git_rows = rows;
+        self.git_paths = paths;
+        self.git_loaded = true;
+        self.clamp(Section::Git);
+    }
+
+    fn load_pickup(&mut self, host: &dyn Host) {
+        use bedouin_core::pickup;
+        let o = &self.outcome;
+        let now = now();
+        let mut got = pickup::gather(
+            host,
+            &pickup::Inputs {
+                config: &o.config,
+                state: &o.state,
+                managers: &o.facts.managers,
+                home: &o.facts.home,
+                env: bedouin_core::apply::step_env(&o.state, &o.facts),
+                now,
+            },
+        )
+        .candidates;
+        // The never-run tail of an apt list is noise here as on the CLI.
+        if got.iter().any(|c| c.score > 3) {
+            got.retain(|c| c.score > 3);
+        }
+        self.pickup = got;
+        self.marks.clear();
+        self.pickup_loaded = true;
+        self.pickup_rows_build(now);
+        self.clamp(Section::Pickup);
+    }
+
+    fn pickup_rows_build(&mut self, now: i64) {
+        self.pickup_rows = self
+            .pickup
+            .iter()
+            .enumerate()
+            .map(|(i, c)| Row {
+                sigil: if self.marks.contains(&i) { '+' } else { ' ' },
+                kind: c.manager.map_or("—".into(), |m| m.to_string()),
+                name: c.name.clone(),
+                detail: format!("{:>2}  {}", c.score, c.reasons(now)),
+                fields: vec![],
+                plan_id: None,
+                details: vec![
+                    ("score".into(), c.score.to_string()),
+                    ("why".into(), c.reasons(now).replace(" · ", "\n")),
+                    (
+                        "add".into(),
+                        c.spec().map_or("cannot be added from here".into(), |s| {
+                            format!("bedouin add {s}")
+                        }),
+                    ),
+                ],
+            })
+            .collect();
+    }
+
+    fn clamp(&mut self, s: Section) {
+        let i = Section::ALL.iter().position(|x| *x == s).unwrap();
+        let len = self.rows_of(s).len();
+        let sel = self.state[i].selected().unwrap_or(0);
+        self.state[i].select((len > 0).then(|| sel.min(len - 1)));
+    }
+
+    /// Space on a pickup row.
+    pub fn toggle_mark(&mut self) {
+        let Some(i) = self.state[self.idx()].selected() else {
+            return;
+        };
+        if self.pickup.get(i).and_then(|c| c.spec()).is_none() {
+            self.note = Some("this one cannot be added: see why on the right".into());
+            return;
+        }
+        if !self.marks.remove(&i) {
+            self.marks.insert(i);
+        }
+        self.pickup_rows_build(now());
+        self.move_by(1);
+    }
+
+    /// Enter on pickup: every marked row, or the one under the cursor, into
+    /// the config in one edit.
+    pub fn add_picked(&mut self, host: &dyn Host) -> Result<(), String> {
+        let rows: Vec<usize> = if self.marks.is_empty() {
+            self.state[self.idx()].selected().into_iter().collect()
+        } else {
+            self.marks.iter().copied().collect()
+        };
+        let picks: Vec<(String, String)> = rows
+            .iter()
+            .filter_map(|&i| self.pickup.get(i))
+            .filter(|c| c.spec().is_some())
+            .filter_map(|c| Some((c.name.clone(), c.manager?.to_string())))
+            .collect();
+        if picks.is_empty() {
+            self.note = Some("nothing addable selected: space marks rows".into());
+            return Ok(());
+        }
+        let path = self.outcome.loaded.entry.clone();
+        let before = read(host, &path)?.ok_or_else(|| format!("{}: gone", path.display()))?;
+        let after = picks
+            .iter()
+            .try_fold(before.clone(), |t, (n, m)| {
+                bedouin_core::edit::add_package(&t, n, m, None)
+            })
+            .map_err(|e| e.to_string())?;
+        host.write(&path, after.as_bytes(), 0o600)
+            .map_err(|e| e.to_string())?;
+        let names: Vec<&str> = picks.iter().map(|(n, _)| n.as_str()).collect();
+        self.mode = Mode::Diff(DiffView {
+            title: format!("{} — added {}", path.display(), names.join(", ")),
+            rows: diff::lines(&before, &after, 2),
+            scroll: 0,
+        });
+        self.note = Some(format!(
+            "added {} — r re-plans, a applies",
+            names.join(", ")
+        ));
+        Ok(())
+    }
+
+    /// p on a git row: that repository, level with its remote, now.
+    pub fn push_selected(&mut self, host: &dyn Host) {
+        let i = self.state[self.idx()].selected();
+        let Some(Some((p, push))) = i.and_then(|i| self.git_paths.get(i)).cloned() else {
+            self.note = Some("select a repository".into());
+            return;
+        };
+        if !push {
+            self.note = Some("pull-only: add `push: true` to this repo to push it".into());
+            return;
+        }
+        self.note = Some(
+            match bedouin_core::gitsync::push_owned(host, &p, "bedouin: local changes") {
+                Ok(what) => format!("{}: {what}", tilde(&p, &self.outcome.facts.home)),
+                Err(e) => format!(
+                    "{}: {}",
+                    tilde(&p, &self.outcome.facts.home),
+                    e.lines().next().unwrap_or("failed")
+                ),
+            },
+        );
+        self.git_loaded = false;
+        self.ensure(host);
+    }
+
+    // ------------------------------------------------------------ commands
+
+    /// Ask before running `bedouin <args>` in the job pane.
+    pub fn ask(&mut self, question: &str, title: &str, args: &[&str]) {
+        self.mode = Mode::Confirm(Pending {
+            question: question.into(),
+            title: title.into(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+        });
+    }
+
+    /// Whether a run of this plan would ask sudo for a password.
+    pub fn needs_root(&self) -> bool {
+        self.outcome.plan.changes().any(|i| i.needs_root)
+    }
+
+    pub fn selected_entry(&self) -> Option<(String, bool)> {
+        let name = self.selected()?.name.clone();
+        match self.section {
+            Section::Packages => Some((name, false)),
+            Section::Languages => Some((name, true)),
+            _ => None,
+        }
+    }
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn tilde(p: &Path, home: &Path) -> String {
+    match p.strip_prefix(home) {
+        Ok(r) => format!("~/{}", r.display()),
+        Err(_) => p.display().to_string(),
     }
 }
 

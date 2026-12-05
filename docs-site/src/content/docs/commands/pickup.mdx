@@ -9,37 +9,66 @@ Most software arrives on a machine without ceremony. You need `ripgrep`, you
 type `apt install ripgrep`, and you carry on. Six months later the config that
 is supposed to rebuild this machine has never heard of it.
 
-`bedouin pickup` asks each package manager what a person installed on purpose,
-subtracts what the config already declares, and shows you the difference.
+`bedouin pickup` lists what is on this machine that the config does not
+declare, ranked by how much it looks like you would miss it, and lets you pick
+which to add.
 
 ```
 $ bedouin pickup
-3 installed by hand, not in the config:
+  #  score  add                             why
+  1      7  apt:gh                          installed by hand · used 41×, today
+  2      6  cargo:zellij                    installed by hand · used 12×, 9d ago
+  3      5  lazygit                         used 30×, 2d ago · ~/.local/bin/lazygit -- no package manager owns it
+  4      4  claude                          used 6×, today · declared for other machines: widen its `only:`
+  … and 58 more installed by hand but never run here: `bedouin -v pickup` lists them
 
-  ripgrep                       bedouin add apt:ripgrep
-  is-odd                        bedouin add npm:is-odd
-  eza                           bedouin add cargo:eza
-
-Adding one records what is already there; it does not reinstall it.
+Add which? Rows like 1-3,5, `all`, or enter for none: 1,2
 ```
 
-It reads. It never writes, never installs, never removes, and **always exits
-0** — this is information, not drift, and a status that never returns to zero
-tells you nothing the second time you look.
+The rows you pick go into the config in **one edit**, then the usual plan and
+confirmation follow. Adding records what is already there; it does not
+reinstall it. Without a terminal, `bedouin pickup --add 1-3,5` (or `--add all`)
+does the same, and leaving `--add` off just prints the list. Exit 0 either way:
+this is information, not drift.
 
-## Adopting one
+## The score
 
-The printed line is the whole mechanism; there is no separate confirm step:
+Four signals, each weak alone, added up so the list reads top-down:
 
-```
-bedouin add apt:ripgrep
-```
+| Signal | Points | What it says |
+|---|---|---|
+| a manager lists it as installed by hand | 3 | you wanted it once |
+| your shell history runs it | 1 each at 1, 5, 20 and 100 uses | you still want it |
+| … last run in the past 30 days (180) | 2 (1) | you want it *now* |
+| the config declares it behind an `only:` this machine does not match | 2 | its `only:` is too narrow |
 
-The first `apply` after that asks the manager whether it already has the
-package. It does, so nothing is installed and the package is recorded as
-**yours** rather than Bedouin's — dropping it from the config later will not
-uninstall it. See [doctor & absorb](/bedouin/commands/doctor-absorb/) for the
-same idea applied to files.
+History is read from `$HISTFILE`, `~/.zsh_history`, `~/.bash_history` and
+fish's history, timestamps included where the shell records them. Each line
+counts the command of every stage of a pipeline, past `sudo`, `env` and
+`VAR=value`, and an alias counts for the command it runs.
+
+A command is matched to its package by name, and when the names differ
+(`rg` from `ripgrep`) by where it lives: brew's `Cellar/<formula>`, npm's
+`node_modules/<package>`, pipx's `venvs/<package>`, `cargo install --list`, and
+`dpkg -S` or `pacman -Qo` for the system directories. History only *lifts* a
+package a manager already lists as asked-for; running `ls` a thousand times does
+not make coreutils something to declare.
+
+Two kinds of row cannot be added from here, and say why:
+
+- **no package manager owns it**: a binary in `~/.local/bin`, `~/bin`,
+  `~/go/bin`, `~/.bun/bin` or `~/.deno/bin` that you run but no manager
+  installed. A fresh machine would be missing it; how it got there is yours to
+  write down (`bedouin install org/repo` for a GitHub release).
+- **declared for other machines**: it is already in the config. The fix is its
+  `only:`, not a second entry.
+
+Rows that are installed by hand and never run here (most of an apt list:
+cloud-init, grub, lvm2) are folded away unless you pass `-v`, or unless they
+are all there is.
+
+The same list is the **pickup** tab in `bedouin tui`: space marks rows, enter
+adds the marked ones.
 
 ## What each manager is asked
 

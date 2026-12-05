@@ -49,6 +49,35 @@ for switching it off to batch a group of changes.
 
 If the config is not a git repository, none of this happens and nothing fails.
 
+## Credentials
+
+Every git command bedouin runs (`sync`, the commit and push after each edit,
+cloning `repos:`) goes through one place, which does three things:
+
+- **No prompts.** `GIT_TERMINAL_PROMPT=0`, so a repository git cannot reach
+  fails with a sentence instead of waiting on a password nobody sees. That
+  matters most in the reconcile daemon.
+- **gh is borrowed.** When `gh` is installed it is added as a credential helper
+  for that command, after any helper you configured. `gh auth login` is then
+  enough for every https GitHub remote.
+- **GitHub over https when ssh is refused.** A config cloned as
+  `git@github.com:you/bedouin-config.git` keeps that remote on every machine.
+  On a machine whose ssh key GitHub does not know, each pull and push used to
+  fail with `Permission denied (publickey)`, while gh sat there signed in and
+  unasked, because credential helpers only answer https. Now bedouin asks
+  GitHub once (`ssh -T git@github.com`) and, on an explicit refusal, sends that
+  command over https instead. Your remote is not changed, and no network or a
+  timeout changes nothing.
+
+`bedouin doctor` says which of these applies here, with the fix:
+
+```
+git
+  ! GitHub refuses this machine's ssh key; git@github.com remotes go over https through gh instead.
+      To use ssh: gh auth refresh -s admin:public_key && gh ssh-key add ~/.ssh/id_ed25519.pub
+  ~/.local/share/bedouin/dotfiles  3 changed, pull-only: `push: true` has sync push it
+```
+
 ## Pulling changes in
 
 ```sh

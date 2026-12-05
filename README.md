@@ -111,18 +111,19 @@ wrote them in.
 |---|---|
 | `bedouin init` | write a starter config |
 | `bedouin plan` | show what would change (exit 2 = changes pending) |
-| `bedouin tui` | browse the config and the plan, edit, diff, apply |
+| `bedouin tui` | browse the config, the plan, git and pickup; edit, diff, apply, sync, remove, absorb |
 | `bedouin ui` | the same in a browser, from a sidecar binary (loopback only unless you pass `--hostname`) |
 | `bedouin apply` | make it so |
 | `bedouin apply --skip jq` | ...without one step that this machine cannot do yet |
 | `bedouin doctor` | report managed content edited by hand (exit 2 = drift) |
+| `bedouin pickup` | what is installed but not declared, ranked by use; pick rows to add them |
 | `bedouin env` | which environment variables the config reads, and whether they are set |
 | `bedouin absorb` | lift those edits back into the config |
 | `bedouin add cargo:zellij@0.40.1` | add a package, then apply |
 | `bedouin remove zellij` | drop it, then undo it on this machine |
 | `bedouin alias gs='git status'` | set an alias without opening the config |
 | `bedouin completions gh -- gh completion -s zsh` | same, for a completion generator |
-| `bedouin sync` | pull the config repo, then apply what changed |
+| `bedouin sync` | pull the config repo and declared repos, push the ones marked `push: true`, then apply what changed |
 | `bedouin reconcile --watch` | keep the machine matching, unattended |
 | `bedouin daemon install` | write the systemd/launchd unit that runs it |
 | `bedouin ssh root@new-box` | install bedouin there, clone the config, apply — over your own keys; `--env` also copies `.env.bedouin` |

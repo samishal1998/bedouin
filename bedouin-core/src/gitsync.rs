@@ -273,3 +273,28 @@ pub fn github_line(
             .into()
     })
 }
+
+/// The repositories bedouin keeps on this machine: the config repository,
+/// which always pushes, and every declared clone that is there. A `subdir:`
+/// snapshot has no history of its own and is left out.
+pub fn kept(
+    host: &dyn Host,
+    root: &Path,
+    repos: &[crate::schema::Repo],
+    home: &Path,
+) -> Vec<(std::path::PathBuf, bool)> {
+    let mut v = vec![(root.to_path_buf(), true)];
+    for r in repos.iter().filter(|r| r.subdir.is_none()) {
+        let dest = crate::loader::normalize(&r.dest, home, home);
+        if host
+            .symlink_meta(&dest.join(".git"))
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            v.push((dest, r.push));
+        }
+    }
+    v.retain(|(p, _)| is_repo(host, p));
+    v
+}

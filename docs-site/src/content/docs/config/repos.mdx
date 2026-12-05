@@ -76,6 +76,31 @@ is re-exported, which is how a moved branch or a re-pointed tag arrives.
 One repo failing does not stop the others, but `sync` **exits non-zero** if any
 of them did not end up as declared. Scripts and `bedouin ssh` read that.
 
+## Repositories you work in: `push: true`
+
+Dotfiles linked into place are edited in the clone: change `~/.config/nvim`
+and the change is in `~/.local/share/bedouin/dotfiles`. A pull-only repo keeps
+those edits forever, uncommitted, and the next re-clone refuses to run over
+them. Mark the repository as yours and `sync` sends them back:
+
+```yaml
+repos:
+  - url: https://github.com/you/dotfiles
+    dest: "{{ vars.store }}/dotfiles"
+    push: true
+```
+
+`bedouin sync` then does for it what it does for the config repository: commit
+everything changed (`bedouin sync: local changes`), pull with `--rebase` so the
+remote's commits land underneath, and push. Repos are cloned `--depth 1`, so the
+first push fetches the rest of the history once. A conflict undoes the pull and
+is reported; nothing is ever force-pushed. `push: true` cannot be combined with
+`subdir:`, because a snapshot has no history to push.
+
+`bedouin doctor` and the **git** tab in `bedouin tui` show every repository's
+uncommitted files and commits to push or pull, and say which pull-only ones are
+holding edits.
+
 ## Bounds
 
 `dest` must be under `$HOME`. No submodule recursion.

@@ -123,3 +123,28 @@ password fresh, so it is not asked for again partway through.
 Nothing waits on a keypress either: steps run with `DEBIAN_FRONTEND`,
 `NONINTERACTIVE` and `MISE_YES` set, which is what Homebrew's installer and
 mise each look for.
+
+## `bedouin tui`
+
+The config and the plan on one screen. Tab moves between sections: plan,
+packages, files, repos, links, aliases, languages, doctor, **git**, **pickup**
+and env. The details of the selected row sit on the right.
+
+| Key | Does |
+|---|---|
+| `enter` | edit the row's fields (on pickup: add the marked rows) |
+| `n` / `e` | new package or alias / open the config in `$EDITOR` at that line |
+| `d` | diff what apply would write against what is there |
+| `r` | re-plan (on git and pickup: ask again) |
+| `a` | apply |
+| `s` | sync |
+| `x` | remove the selected package or language |
+| `A` / `C` | absorb hand edits / adopt detected completions |
+| `space` | mark a pickup row |
+| `p` | push the selected repository (git tab, `push: true` repos) |
+
+Each command asks first, then runs as `bedouin <command> -y` with its output
+streamed into a pane. A key closes the pane once it is done, and the plan is
+redrawn. A password cannot be typed into a pane, so when a run needs sudo and
+sudo holds no credential yet, the screen steps aside for `sudo -v` alone and
+comes back.

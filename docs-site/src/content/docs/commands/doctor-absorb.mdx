@@ -33,6 +33,12 @@ It reports four things, and they are not the same problem:
 For a block inside your own rc file, only the text *between the markers* is
 compared, so your own edits elsewhere in that file are not drift.
 
+Then a **git** section, when there is something to say (`-v` lists every
+repository): whether GitHub accepts this machine's ssh key and what bedouin
+does if it does not, and each repository with uncommitted files or commits to
+push or pull. See [credentials](/bedouin/guides/config-repo/#credentials). It
+does not change the exit code.
+
 ## `bedouin absorb`
 
 The other half of the loop. `doctor` finds the edit; `absorb` lifts it back

@@ -3,6 +3,48 @@
 Dates are release dates. Versions before 0.2.0 are omitted: they predate this
 file and nothing depended on them.
 
+## 0.26.0 — 2026-12-05
+
+**GitHub over https when GitHub refuses the ssh key.** A config cloned as
+`git@github.com:…` keeps that remote on every machine, and on one whose key
+GitHub does not know, `sync`, `absorb` and every edit's commit-and-push failed
+with `Permission denied (publickey)`, while gh sat there signed in and unasked,
+because credential helpers only answer https. Every network git command that
+would reach GitHub over ssh now asks GitHub once (`ssh -T`, no prompt) and, on
+an explicit refusal, runs over https through gh for that command. The remote is
+not changed, and no ssh, no network or a timeout leaves the command alone.
+
+**`bedouin doctor` has a git section**: how GitHub is reached from here, with
+the one command that fixes it, and every repository bedouin keeps that has
+uncommitted files or commits to push or pull.
+
+**`push: true` on a repo.** `bedouin sync` commits what changed in it, pulls
+with `--rebase`, and pushes, the way it already did for the config repository.
+For a dotfiles clone whose directories are linked into place, edits made
+through the links now go back instead of piling up until a re-clone refuses to
+run over them. The shallow clone is unshallowed once before the first push. A
+conflict undoes the pull and is reported; nothing is force-pushed. `push:` with
+`subdir:` is refused when the config is read.
+
+**`pickup` ranks and lets you pick.** Each row gets a score from four signals:
+installed by hand, how often and how recently your shell history runs it, and
+whether the config declares it only for other machines. It also lists binaries
+in `~/.local/bin` (and `~/bin`, `~/go/bin`, `~/.bun/bin`, `~/.deno/bin`) that
+you run and no manager owns. History is matched to packages by name and, where
+the names differ, by where the binary lives (Cellar, node_modules, pipx venvs,
+`cargo install --list`, `dpkg -S`, `pacman -Qo`). Pick rows by number (`1-3,5`,
+`all`) at the prompt or with `--add`, and they go into the config in one edit.
+Rows installed by hand and never run here are folded unless `-v`.
+
+**The TUI grows git and pickup tabs, and runs commands in a pane.** Apply,
+sync (`s`), remove (`x`), absorb (`A`) and adopt completions (`C`) each ask
+first, then run as `bedouin <cmd> -y` with output streamed into a pane, instead
+of dropping out of the screen. When sudo would ask for a password, the TUI steps
+out for `sudo -v` alone first. The git tab pushes a `push: true` repository with
+`p`; the pickup tab marks rows with space and adds them with enter.
+
+**Fixed:** `r` in the TUI said "re-planned" and did not re-plan.
+
 ## 0.25.0 — 2026-11-06
 
 **Completions are found without being declared.** For a package with no

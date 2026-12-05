@@ -36,6 +36,7 @@ pub fn draw(app: &mut App, f: &mut Frame) {
     match &app.mode {
         Mode::Diff(_) => diff_pane(app, f),
         Mode::Form(_) => form_pane(app, f),
+        Mode::Job(_) => job_pane(app, f),
         _ => {}
     }
 }
@@ -222,13 +223,28 @@ fn empty_note(s: Section) -> String {
         Section::Plan => "No changes. The machine matches the config.".into(),
         Section::Doctor => "No drift. Everything managed matches what bedouin wrote.".into(),
         Section::Env => "This config reads no environment variables.".into(),
+        Section::Git => "No repositories here.".into(),
+        Section::Pickup => {
+            "Nothing on this machine that the config does not already declare.".into()
+        }
         _ => format!("Nothing declared under `{}:`.", s.title()),
     }
 }
 
 fn footer(app: &App, f: &mut Frame, area: Rect) {
     let (text, style) = match &app.mode {
-        Mode::Confirm => ("apply these changes?  y / n".to_string(), theme::accent()),
+        Mode::Confirm(p) => (format!("{}  y / n", p.question), theme::accent()),
+        Mode::Job(j) => match j.done {
+            None => ("running…   j/k scroll".to_string(), theme::label()),
+            Some(true) => (
+                "done — any key returns and re-plans".to_string(),
+                theme::accent(),
+            ),
+            Some(false) => (
+                "it did not finish cleanly — read above; any key returns".to_string(),
+                theme::label(),
+            ),
+        },
         Mode::Form(_) => (
             "↑/↓ field   enter commit   esc cancel".to_string(),
             theme::label(),
@@ -247,8 +263,15 @@ fn footer(app: &App, f: &mut Frame, area: Rect) {
                 )
             } else {
                 (
-                    "tab section   j/k move   enter edit   n new   e $EDITOR   d diff   a apply   q quit"
-                        .to_string(),
+                    match app.section {
+                        Section::Pickup => "space mark   enter add marked   r re-ask   a apply   tab section   q quit",
+                        Section::Git => "p push this repo   s sync   r refresh   tab section   q quit",
+                        Section::Packages | Section::Languages => {
+                            "enter edit   n new   x remove   d diff   e $EDITOR   a apply   s sync   A absorb   C adopt   q quit"
+                        }
+                        _ => "tab section   j/k move   enter edit   n new   e $EDITOR   d diff   a apply   s sync   A absorb   q quit",
+                    }
+                    .to_string(),
                     theme::quiet(),
                 )
             }
@@ -340,6 +363,38 @@ fn form_pane(app: &App, f: &mut Frame) {
         Paragraph::new(body)
             .block(framed(&form.title))
             .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn job_pane(app: &App, f: &mut Frame) {
+    let Mode::Job(j) = &app.mode else { return };
+    let area = centred(f.area(), 92, 86);
+    f.render_widget(Clear, area);
+    let inner = area.height.saturating_sub(2) as usize;
+    // Follow the bottom unless scrolled back.
+    let end = j.lines.len().saturating_sub(j.back);
+    let start = end.saturating_sub(inner);
+    let lines: Vec<Line> = j.lines[start..end]
+        .iter()
+        .map(|l| {
+            let style = if l.contains('✗') || l.starts_with("bedouin:") || l.contains("error") {
+                theme::removed()
+            } else if l.contains('✓') {
+                theme::added()
+            } else {
+                theme::body()
+            };
+            Line::styled(l.clone(), style)
+        })
+        .collect();
+    let state = match j.done {
+        None => "running",
+        Some(true) => "done",
+        Some(false) => "failed",
+    };
+    f.render_widget(
+        Paragraph::new(lines).block(framed(&format!("{} — {state}", j.title))),
         area,
     );
 }
